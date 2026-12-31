@@ -38,7 +38,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.4 (2026-12-31)"
+VERSION = "1.7 (2026-12-31)"
 KST = timezone(timedelta(hours=9))
 HOME = os.path.expanduser("~")
 OUT_DIR = os.path.join(HOME, "kis60")       # 결과 폴더 (앱키 없음)
@@ -60,7 +60,13 @@ P_INDEX = "/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice"  # 
 P_PRICE = "/uapi/domestic-stock/v1/quotations/inquire-price"                  # FHKST01010100
 P_PS_TITLE = "/uapi/domestic-stock/v1/quotations/psearch-title"               # HHKST03900300
 P_PS_RESULT = "/uapi/domestic-stock/v1/quotations/psearch-result"             # HHKST03900400
-READ_ONLY_PATHS = (P_DAILY, P_INDEX, P_PRICE, P_PS_TITLE, P_PS_RESULT)
+P_O_DAILY = "/uapi/overseas-price/v1/quotations/dailyprice"                   # HHDFS76240000 해외 일봉
+P_O_DETAIL = "/uapi/overseas-price/v1/quotations/price-detail"                # HHDFS76200200 해외 현재가 상세
+P_O_INDEX = "/uapi/overseas-price/v1/quotations/inquire-daily-chartprice"     # FHKST03030100 해외 지수 일봉
+P_O_CAP = "/uapi/overseas-stock/v1/ranking/market-cap"                        # HHDFS76350100 해외 시가총액 순위
+P_O_AMT = "/uapi/overseas-stock/v1/ranking/trade-pbmn"                        # HHDFS76320010 해외 거래대금 순위
+READ_ONLY_PATHS = (P_DAILY, P_INDEX, P_PRICE, P_PS_TITLE, P_PS_RESULT,
+                   P_O_DAILY, P_O_DETAIL, P_O_INDEX, P_O_CAP, P_O_AMT)
 
 # 시험용: 내 컴퓨터 안의 가짜 서버로만 바꿀 수 있다 (다른 주소는 무시)
 _t = os.environ.get("KIS60_TEST_API", "")
@@ -826,6 +832,246 @@ def chart_check(rows, idx, bars=60):
     return out
 
 
+# ---------------------------------------------------------------------------
+# 해외 (미국·일본·중국·홍콩): 시가총액·거래대금 순위에 든 종목만 일봉을 받아 60거래일 신고가를 본다
+# ---------------------------------------------------------------------------
+O_MARKETS_ALL = [   # (묶음, 거래소 코드들, 지수 후보 코드, 장 마감 시각(한국 시간, 시·분). None 은 실행 시각에 항상 마감)
+    ("미국", ("NAS", "NYS", "AMS"), ("SPX", "COMP"), None),
+    ("일본", ("TSE",), ("JP#NI225", "N225"), (15, 40)),
+    ("중국", ("SHS", "SZS"), ("SHANG", "CH#SHCOMP", "SSEC"), (16, 10)),
+    ("홍콩", ("HKS",), ("HK#HS", "HSI"), (17, 20)),
+]
+O_MARKETS = O_MARKETS_ALL[:1]      # --us-only 를 주면 미국만 본다. 기본은 미국·일본·중국·홍콩
+O_MIN_CAP_KRW = 1e12        # 시가총액 1조 원
+O_MIN_AMT_KRW = 5e11        # 하루 거래대금 5천억 원
+
+
+def o_rank(sess, path, tr_id, excd, extra):
+    """순위 조회 첫 쪽. 한 번에 받는 만큼만 본다(전 종목이 아니다)."""
+    p = {"EXCD": excd, "VOL_RANG": "0", "KEYB": "", "AUTH": ""}
+    p.update(extra)
+    d = sess.get(path, tr_id, p)
+    if d.get("rt_cd") != "0":
+        return [], "%s [%s] %s" % (excd, d.get("msg_cd"), (d.get("msg1") or "").strip())
+    return [r for r in (d.get("output2") or []) if r.get("symb")], ""
+
+
+def o_daily(sess, excd, symb, bymd=""):
+    d = sess.get(P_O_DAILY, "HHDFS76240000",
+                 {"AUTH": "", "EXCD": excd, "SYMB": symb, "GUBN": "0", "BYMD": bymd, "MODP": "1"})
+    if d.get("rt_cd") != "0":
+        return None
+    rows = []
+    for r in d.get("output2") or []:
+        day, close = r.get("xymd"), num(r.get("clos"))
+        if day and close > 0:
+            rows.append((day, close, num(r.get("tvol")), num(r.get("tamt")),
+                         num(r.get("open")) or close, num(r.get("high")) or close, num(r.get("low")) or close))
+    rows.sort()
+    return rows
+
+
+def o_index(sess, codes, today):
+    """해외 지수 일봉. 코드 이름이 확실하지 않아 후보를 차례로 시도한다."""
+    for code in codes:
+        try:
+            rows = {}
+            end = today
+            for _ in range(3):
+                start = end - timedelta(days=95)
+                d = sess.get(P_O_INDEX, "FHKST03030100", {
+                    "FID_COND_MRKT_DIV_CODE": "N", "FID_INPUT_ISCD": code,
+                    "FID_INPUT_DATE_1": start.strftime("%Y%m%d"), "FID_INPUT_DATE_2": end.strftime("%Y%m%d"),
+                    "FID_PERIOD_DIV_CODE": "D"})
+                if d.get("rt_cd") != "0":
+                    break
+                got = [(r.get("stck_bsop_date"), num(r.get("ovrs_nmix_prpr"))) for r in (d.get("output2") or [])]
+                got = [g for g in got if g[0] and g[1] > 0]
+                if not got:
+                    break
+                rows.update(got)
+                end = datetime.strptime(min(g[0] for g in got), "%Y%m%d").replace(tzinfo=KST) - timedelta(days=1)
+            ser = sorted(rows.items())
+            if len(ser) >= 50:
+                c = [x[1] for x in ser]
+                m50 = sum(c[-50:]) / 50
+                return {"code": code, "date": ser[-1][0], "close": c[-1], "sma50": round(m50, 2),
+                        "above50": c[-1] > m50, "gap50_pct": round((c[-1] / m50 - 1) * 100, 2),
+                        "change_pct": round((c[-1] / c[-2] - 1) * 100, 2)}, dict(ser)
+        except Stop:
+            raise
+        except Exception:
+            continue
+    return None, {}
+
+
+def run_overseas(sess, now, args):
+    out = {"version": VERSION, "run_at": now.strftime("%Y-%m-%d %H:%M:%S KST"), "markets": [], "notes": [],
+           "rule": "순위(시가총액·거래대금 첫 쪽)에 든 종목만 검사. 종가 기준 60거래일 신고가. "
+                   "원화 환산 시총 1조 원·거래대금 5천억 원 이상이면 pass_big."}
+    bars = {"_columns": ["일자", "시가", "고가", "저가", "종가", "거래대금(현지 통화)"]}
+    today = now.strftime("%Y%m%d")
+    for mname, excds, idx_codes, close_kst in (O_MARKETS if getattr(args, "us_only", False) else O_MARKETS_ALL):
+        M = {"market": mname, "stocks": [], "errors": []}
+        idx, idx_map = o_index(sess, idx_codes, now)
+        M["index"] = idx
+        if not idx:
+            M["errors"].append("지수 일봉을 받지 못함(코드 확인 필요): %s" % ", ".join(idx_codes))
+        M["verdict"] = ("투자 가능" if idx["above50"] else "현금") if idx else "확인 못 함"
+        uni = {}
+        for ex in excds:
+            for path, tr, extra, key in ((P_O_CAP, "HHDFS76350100", {}, "cap"),
+                                         (P_O_AMT, "HHDFS76320010", {"NDAY": "0", "PRC1": "", "PRC2": ""}, "amt")):
+                rows, err = o_rank(sess, path, tr, ex, extra)
+                if err:
+                    M["errors"].append(err)
+                for r in rows:
+                    u = uni.setdefault((ex, r["symb"]), {"excd": ex, "symb": r["symb"], "name": (r.get("name") or "").strip(),
+                                                         "ename": (r.get("ename") or "").strip(), "src": []})
+                    u["src"].append(key)
+                    for k in ("tomv", "mcap", "shar", "tamt", "last"):
+                        if r.get(k) not in (None, ""):
+                            u["rank_" + k] = num(r.get(k))
+        M["universe"] = len(uni)
+        still_open = bool(close_kst) and (now.hour, now.minute) < close_kst
+        lock = threading.Lock()
+
+        def work(u):
+            try:
+                rows = o_daily(sess, u["excd"], u["symb"])
+            except Stop:
+                raise
+            except Exception:
+                rows = None
+            if not rows:
+                return None
+            if still_open and rows[-1][0] == today:
+                rows = rows[:-1]                    # 아직 장중인 시장은 오늘 봉을 빼고 전 거래일 종가로 본다
+            return (u, rows)
+
+        with ThreadPoolExecutor(max_workers=args.workers) as ex_:
+            got = [g for g in ex_.map(work, list(uni.values())) if g]
+        if not got:
+            M["errors"].append("일봉을 받은 종목이 없음")
+            out["markets"].append(M)
+            continue
+        dates = {}
+        for _u, rows in got:
+            dates[rows[-1][0]] = dates.get(rows[-1][0], 0) + 1
+        asof = max(dates, key=lambda k: (dates[k], k))
+        M["asof"], M["checked"], M["intraday_dropped"] = asof, len(got), still_open
+        highs = []
+        for u, rows in got:
+            a = analyze(rows, asof, args.bars)
+            if a and a["kind"] == "newhigh":
+                a.update(excd=u["excd"], code=u["symb"], name=u["name"], ename=u["ename"], src=u["src"],
+                         rank_tomv=u.get("rank_tomv"), rank_shar=u.get("rank_shar"), rank_tamt=u.get("rank_tamt"))
+                a["_rows"] = rows
+                highs.append(a)
+
+        def detail(r):
+            rows0 = r.pop("_rows")
+            try:
+                d = sess.get(P_O_DETAIL, "HHDFS76200200", {"AUTH": "", "EXCD": r["excd"], "SYMB": r["code"]})
+                o = d.get("output") or {}
+            except Stop:
+                raise
+            except Exception:
+                o = {}
+            fx = num(o.get("t_rate"))
+            shar = num(o.get("shar")) or (r.get("rank_shar") or 0)
+            r["curr"], r["fx"] = o.get("curr", ""), fx
+            r["cap_local"] = (shar * r["close"]) if shar else None       # 상장주식수 × 종가 (현지 통화)
+            r["tomv_raw"], r["shar_raw"] = o.get("tomv"), o.get("shar")  # 단위 확인용 원자료
+            r["cap_krw"] = (r["cap_local"] * fx) if (r["cap_local"] and fx) else None
+            r["amount_krw"] = (r["amount"] * fx) if (r.get("amount") and fx) else None
+            r["pass_big"] = bool(r["cap_krw"] and r["amount_krw"] and
+                                 r["cap_krw"] >= O_MIN_CAP_KRW and r["amount_krw"] >= O_MIN_AMT_KRW)
+            r["h52_today"] = bool(o.get("h52d")) and o.get("h52d") == asof
+            long_rows = rows0
+            if r["pass_big"]:
+                try:
+                    for _ in range(2):
+                        end = (datetime.strptime(long_rows[0][0], "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+                        more = o_daily(sess, r["excd"], r["code"], end)
+                        if not more:
+                            break
+                        have = {x[0] for x in long_rows}
+                        long_rows = sorted([x for x in more if x[0] not in have] + long_rows)
+                except Stop:
+                    raise
+                except Exception:
+                    pass
+                with lock:
+                    bars["%s:%s" % (r["excd"], r["code"])] = {"name": r["name"] or r["ename"], "market": mname,
+                        "rows": [[x[0], x[4], x[5], x[6], x[1], x[3]] for x in long_rows][-260:]}
+            try:
+                r["chart"] = chart_check([x for x in long_rows if x[0] <= asof], idx_map, args.bars)
+            except Exception as e:
+                r["chart"] = {"error": str(e)[:80]}
+            fl = []
+            if r.get("first_breakout"):
+                fl.append("첫 돌파")
+            if r.get("ret15", 0) >= 50:
+                fl.append("15거래일 +50% 이상")
+            r["flags"] = fl
+
+        with ThreadPoolExecutor(max_workers=args.workers) as ex_:
+            list(ex_.map(detail, highs))
+        highs.sort(key=lambda r: -(r.get("cap_krw") or 0))
+        keep = ("excd", "code", "name", "ename", "curr", "fx", "close", "change_pct", "cap_local", "cap_krw", "amount",
+                "amount_krw", "amount_ratio", "streak", "count20", "first_breakout", "ret5", "ret15", "ret20", "ret60",
+                "pass_big", "h52_today", "flags", "chart", "src", "tomv_raw", "shar_raw", "rank_tomv", "rank_tamt", "bars")
+        M["stocks"] = [{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items() if k in keep} for r in highs]
+        M["newhigh"] = len(highs)
+        M["newhigh_big"] = sum(1 for r in highs if r.get("pass_big"))
+        out["markets"].append(M)
+    out["api_calls"] = sess.calls
+    with open(os.path.join(OUT_DIR, "overseas_latest.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
+    with open(os.path.join(OUT_DIR, "overseas_%s.json" % today), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    if len(bars) > 1:
+        with open(os.path.join(OUT_DIR, "bars_overseas_latest.json"), "w", encoding="utf-8") as f:
+            json.dump(bars, f, ensure_ascii=False, separators=(",", ":"))
+    return out
+
+
+def overseas_text(out):
+    L = ["", "해외 60일 신고가 (한국투자증권 Open API, 순위 첫 쪽에 든 종목만 검사)"]
+    for M in out["markets"]:
+        i = M.get("index")
+        head = "[%s] " % M["market"]
+        if i:
+            head += "지수 %s %.2f (%+.2f%%) | 50일선 %.2f | %s (%+.2f%%) -> %s" % (
+                i["code"], i["close"], i["change_pct"], i["sma50"], "위" if i["above50"] else "아래", i["gap50_pct"], M["verdict"])
+        else:
+            head += "지수 확인 못 함"
+        L.append(head)
+        if M.get("asof"):
+            L.append("  기준일 %s%s | 검사 %d종목 | 60일 신고가 %d개 | 시총 1조·거래대금 5천억 원 이상 %d개" % (
+                M["asof"], " (장중이라 전 거래일 종가)" if M.get("intraday_dropped") else "", M.get("checked", 0),
+                M.get("newhigh", 0), M.get("newhigh_big", 0)))
+        for r in M.get("stocks", []):
+            if not r.get("pass_big"):
+                continue
+            ch = r.get("chart") or {}
+            L.append("  %s %s(%s) | %s %s %+.2f%% | 시총 %s | 거래대금 %s%s | %s일 연속, 20일 중 %s일%s | 차트 %s/%s%s" % (
+                r["excd"], r.get("name") or r.get("ename"), r["code"], format(r["close"], ",.2f"), r.get("curr", ""),
+                r.get("change_pct") or 0, fmt_eok((r.get("cap_krw") or 0) / 1e8), fmt_eok((r.get("amount_krw") or 0) / 1e8),
+                (" (평균의 %.1f배)" % r["amount_ratio"]) if r.get("amount_ratio") else "", r.get("streak"), r.get("count20"),
+                (" | " + ", ".join(r["flags"])) if r.get("flags") else "", ch.get("pass", "-"), ch.get("total", "-"),
+                (" 경고: " + ", ".join(ch["warns"])) if ch.get("warns") else ""))
+        rest = [r for r in M.get("stocks", []) if not r.get("pass_big")]
+        if rest:
+            L.append("  기준 미달 또는 환산 못 한 신고가 %d개: %s" % (len(rest), ", ".join(
+                (r.get("name") or r.get("ename") or r["code"]) for r in rest[:25]) + (" 등" if len(rest) > 25 else "")))
+        for e in M.get("errors", []):
+            L.append("  참고: " + e)
+    L.append("해외는 처음 넣은 기능입니다. 시총·환율 단위는 첫 실행 결과로 확인이 필요합니다. 매수·매도 권유가 아닙니다.")
+    return "\n".join(L)
+
+
 def fmt_eok(x):
     """억 원 단위 숫자를 '1조 2,345억' 꼴로."""
     if x is None:
@@ -1029,6 +1275,22 @@ def run(args):
     write_outputs(result)
     print()
     print(summary_text(result))
+    otext = ""
+    if not args.no_overseas:
+        print()
+        print("해외 확인 (미국·일본·중국·홍콩, 몇 분 걸립니다)")
+        try:
+            otext = overseas_text(run_overseas(sess, now, args))
+        except Stop as e:
+            otext = "\n해외 확인을 끝내지 못했습니다: %s" % e
+        except Exception as e:
+            otext = "\n해외 확인 중 오류: %s" % str(e)[:200]
+        print(otext)
+        try:
+            with open(os.path.join(OUT_DIR, "summary_overseas.txt"), "w", encoding="utf-8") as f:
+                f.write(otext.strip() + "\n")
+        except OSError:
+            pass
     print()
     print("저장 위치: %s  (latest.json, newhigh_%s.csv, summary_%s.txt, history.csv)"
           % (OUT_DIR, asof, asof))
@@ -1036,7 +1298,7 @@ def run(args):
     if step:
         try:
             with open(step, "a", encoding="utf-8") as f:
-                f.write("```\n" + summary_text(result) + "\n```\n")
+                f.write("```\n" + summary_text(result) + "\n" + otext + "\n```\n")
         except OSError:
             pass
     if sys.platform == "darwin":
@@ -1327,6 +1589,8 @@ def main():
     ap.add_argument("--bars", type=int, default=60, help="신고가 기간(거래일). 기본 60")
     ap.add_argument("--workers", type=int, default=4, help=argparse.SUPPRESS)
     ap.add_argument("--no-psearch", action="store_true", help="조건검색 대조를 건너뛴다")
+    ap.add_argument("--no-overseas", action="store_true", help="해외 확인을 건너뛴다")
+    ap.add_argument("--us-only", action="store_true", help="해외는 미국만 본다")
     args = ap.parse_args()
     for stream in (sys.stdout, sys.stderr):
         try:
