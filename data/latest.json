@@ -2,7 +2,7 @@
  "version": "1.7 (2026-12-31)",
  "source": "한국투자증권 Open API (KRX 정규장, 수정주가 일봉). 종목 목록은 한투 종목정보파일.",
  "asof": "20261230",
- "run_at": "2027-01-01 00:31:32 KST",
+ "run_at": "2027-01-01 16:56:19 KST",
  "intraday": false,
  "session": "종가 기준",
  "bars": 60,
@@ -15235,5 +15235,5 @@
  },
  "notes": [],
  "api_calls": 2995,
- "seconds": 663
+ "seconds": 570
 }
