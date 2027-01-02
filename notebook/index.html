@@ -85,9 +85,11 @@ footer svg{display:block;margin:0 auto 4px;width:28px;height:28px;fill:none;stro
 footer .on{background:var(--ink);color:var(--bg)}
 #toast{position:fixed;inset:auto 16px calc(92px + env(safe-area-inset-bottom,0px));max-width:600px;margin:auto;background:var(--ink);color:var(--bg);border-radius:14px;padding:.8rem 1rem;display:flex;gap:.8rem;align-items:center;justify-content:space-between;font-weight:600;z-index:3;pointer-events:none}
 #toast[hidden]{display:none}body:has(#toast:not([hidden])){padding-bottom:calc(110px + 7rem)}html:has(#toast:not([hidden])){scroll-padding-bottom:calc(100px + 7rem)}#toast button{background:transparent;border-color:currentColor;flex:none;pointer-events:auto}
+@media(max-height:430px){footer{position:static}}
 </style></head><body>
 <div id="app"><header><div class="in"><h1>엄마의 수첩</h1><p>수첩을 펴고 있어요</p></div></header></div>
 <div id="toast" role="status" hidden></div>
+<input type="file" id="file" accept=".json,application/json" hidden>
 <footer><div id="tabs"></div></footer>
 <script>
 {
@@ -99,7 +101,10 @@ const move=(s,n)=>{const d=D(s);d.setDate(d.getDate()+n);return iso(d)};
 const W='일월화수목금토', won=n=>Number(n||0).toLocaleString('ko-KR')+'원';
 const label=s=>{const d=D(s);return (d.getFullYear()===new Date().getFullYear()?'':d.getFullYear()+'년 ')+(d.getMonth()+1)+'월 '+d.getDate()+'일 '+W[d.getDay()]+'요일'};
 const mLabel=s=>{const d=D(s);return d.getFullYear()+'년 '+(d.getMonth()+1)+'월'};
-const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch{return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch{return false}}};
+/* 휴대폰 앱(android/)에서는 Phone이 앱 안의 파일에 저장한다. 파일이 깨졌으면 전날 것을 읽는다. */
+const Phone=window.Phone||null;
+const store=Phone?{get(k){for(const t of[Phone.load(k),Phone.loadOld(k)])try{if(t)return JSON.parse(t)}catch{}return null},set(k,v){try{return Phone.save(k,JSON.stringify(v))}catch{return false}}}
+:{get(k){try{return JSON.parse(localStorage.getItem(k))}catch{return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch{return false}}};
 
 const MEALS=[['m1','아침'],['m2','오전 간식'],['m3','점심'],['m4','오후 간식'],['m5','저녁']];
 const FOODS=['밥','죽','미역국','된장국','계란','두부','생선','고기','나물','김치','고구마','과일','두유','요구르트'];
@@ -252,7 +257,7 @@ function nut(){
   <h2>영양제, 병원에 물어보세요</h2><p>영양제는 피검사를 보고 정하는 것이 안전해요. 새로 사서 드시기 전에 의사나 약사에게 먼저 물어보세요.</p>
   <h3>위 수술을 받으셨나요?</h3><div class="chips">${OPS.map(([v,l])=>`<button class="${op===v?'on':''}" aria-pressed="${op===v}" data-a="op" data-v="${v}">${l}</button>`).join('')}</div>
   ${supOrder(op,t).map(([a,w,q])=>`<div class="nu"><h3>${a}</h3><p>${w(op)}</p><p><b>“${q}”</b></p></div>`).join('')}
-  <button class="wide" style="margin-top:1.2rem" data-a="askcopy">병원에 물어볼 것 복사하기</button>${S.copy?`<textarea id="copied" readonly aria-label="병원에 물어볼 것">${esc(S.copy)}</textarea>`:''}
+  <button class="wide" style="margin-top:1.2rem" data-a="askcopy">병원에 물어볼 것 ${Phone?'보내기':'복사하기'}</button>${S.copy?`<textarea id="copied" readonly aria-label="병원에 물어볼 것">${esc(S.copy)}</textarea>`:''}
   <h2>이럴 때는 바로 병원에 가세요</h2><ul><li>손발이 저리거나 걸음이 휘청거릴 때</li><li>자꾸 어지럽거나 숨이 찰 때</li><li>끈적한 검은 변을 볼 때</li><li>까닭 없이 살이 빠질 때</li></ul>
   <h2>알아두세요</h2><p>적어 주신 음식 이름만 보고 세어요. 드신 양이나 몸 상태는 알 수 없으니 진단이 아니에요. 병원에서 따로 들으신 말씀이 있으면 그 말씀을 따르세요.</p>
   <p class="note">참고한 곳: <a href="https://www.mskcc.org/cancer-care/patient-education/eating-after-your-gastrectomy">메모리얼 슬론 케터링 암센터</a>, <a href="https://cancer.snuh.org/info/classification/list17.do?searchType=&amp;tab=7&amp;seq_no=35">서울대학교암병원</a>, <a href="https://www.cancer.go.kr">국가암정보센터</a>, <a href="https://health.kdca.go.kr/healthinfo/biz/health/gnrlzHealthInfo/gnrlzHealthInfo/gnrlzHealthInfoView.do?cntnts_sn=6761">질병관리청</a></p></main>`;
@@ -298,9 +303,9 @@ function cal(){
   return head('','달력',monNav())+`<main class="in"><p style="margin:1rem 0 .4rem">날짜를 누르면 그날 기록이 나와요.</p><div class="cal">${[...W].map(x=>`<span>${x}</span>`).join('')}${'<span></span>'.repeat(D(k+'-01').getDay())}${r.days.map(([s,f,e,w])=>`<button class="${s===today()?'now':''}" ${s>today()?'disabled':''} data-a="pick" data-v="${s}" aria-label="${label(s)}${f?', 식단':''}${e?', 운동':''}${w?', 가계부':''}">${+s.slice(8)}<i>${f?'<u class="c-food"></u>':''}${e?'<u class="c-ex"></u>':''}${w?'<u class="c-won"></u>':''}</i></button>`).join('')}</div>
   <h2>${mLabel(S.date)} 모아보기</h2>${t('food','식단 적은 날',r.f+'일')}${t('ex','운동한 날',r.e+'일')}${t('ex','걸은 시간',r.w+'분')}${t('won','쓴 돈',won(r.o))}${r.g?t('won','들어온 돈',won(r.g)):''}
   ${r.bad.length?`<h2>속이 불편했던 끼니</h2>${r.bad.map(([s,m,f])=>`<p><b>${label(s)} ${m}</b><br>${esc(f)}</p>`).join('')}`:''}
-  <button class="wide" style="margin-top:1.4rem" data-a="copy">이 달 기록 복사하기</button><p class="note">복사한 뒤 카카오톡이나 문자에 붙여 넣을 수 있어요.</p>${S.copy?`<textarea id="copied" readonly aria-label="이 달 기록">${esc(S.copy)}</textarea>`:''}
+  <button class="wide" style="margin-top:1.4rem" data-a="copy">이 달 기록 ${Phone?'보내기':'복사하기'}</button><p class="note">${Phone?'카카오톡이나 문자로 가족에게 보낼 수 있어요.':'복사한 뒤 카카오톡이나 문자에 붙여 넣을 수 있어요.'}</p>${S.copy?`<textarea id="copied" readonly aria-label="이 달 기록">${esc(S.copy)}</textarea>`:''}
   <h2>글씨 크기</h2><div class="size" style="--k:#5a3a8a">${['크게','더 크게','아주 크게'].map((x,i)=>`<button class="${z===String(i+1)?'on':''}" aria-pressed="${z===String(i+1)}" data-a="size" data-v="${i+1}">${x}</button>`).join('')}</div>
-  <h2>가족이 챙겨 주세요</h2><p>가끔 모든 기록을 파일로 따로 보관해 두세요.</p><button class="wide" data-a="backup">모든 기록 파일로 보관하기</button></main>`;
+  <h2>가족이 챙겨 주세요</h2><p>가끔 모든 기록을 파일로 따로 보관해 두세요.</p><button class="wide" data-a="backup">모든 기록 파일로 보관하기</button><button class="wide" data-a="restore">보관한 파일 불러오기</button></main>`;
 }
 function monthText(){
   const k=S.date.slice(0,7),r=stats(k),L=[mLabel(S.date)+' 기록',`식단 ${r.f}일 / 운동 ${r.e}일 / 걷기 ${r.w}분`,`쓴 돈 ${won(r.o)} / 들어온 돈 ${won(r.g)}`];
@@ -320,6 +325,16 @@ function render(top){
 /* 글을 쓰는 동안에는 화면을 다시 그리지 않는다 (한글 입력이 끊기지 않게) */
 const refresh=()=>{document.activeElement?.matches?.('input,textarea')?later=true:render()};
 function toast(t,u){undo=u||null;$('toast').innerHTML=`<span>${esc(t)}</span>${u?'<button data-a="undo">되돌리기</button>':''}`;$('toast').hidden=false;clearTimeout(tt);tt=setTimeout(()=>$('toast').hidden=true,u?9000:3500)}
+const give=t=>{if(Phone)return Phone.share(t);S.copy=t;const no=()=>toast('아래 글을 길게 눌러 복사하세요');navigator.clipboard?navigator.clipboard.writeText(t).then(()=>toast('복사했어요'),no):no()};
+/* 보관 파일을 지금 기록에 더한다. 같은 칸에 적힌 것이 있으면 파일에 있는 것으로 바뀐다. */
+async function load(file){
+  try{const o=JSON.parse(await file.text()),k=obj(o)?Object.keys(o).filter(k=>(/^\d{4}-\d\d$/.test(k)||k==='settings')&&obj(o[k])):[];
+    if(!k.length)throw 0;k.forEach(x=>put(x,o[x]));toast(`${k.filter(x=>x!=='settings').length}달 기록을 불러왔어요`)}
+  catch{toast('수첩에서 보관한 파일이 아니에요')}
+  render();
+}
+/* 휴대폰의 뒤로 가기 단추. 더 돌아갈 곳이 없으면 false */
+window.goBack=()=>{if(S.form||S.edit)S.form=null,S.edit=false;else if(S.v==='nut')A.go('food');else if(S.v!=='home')A.go('home');else return false;render(true);return true};
 const setFood=f=>putDay(S.date,{meals:{[S.open]:{f}}});
 const nowMeal=()=>{const h=new Date().getHours();return h<10?'m1':h<12?'m2':h<15?'m3':h<17?'m4':'m5'};
 const closeAll=()=>{S.open='';S.food='';S.edit=false;S.exn='';S.form=null;S.copy=''};
@@ -354,20 +369,23 @@ const A={
   undo(){undo?.();undo=null;$('toast').hidden=true},
   retry(){fail=false;flush()},
   size(v){document.documentElement.dataset.size=v;store.set(SK,v)},
-  copy(){S.copy=monthText();navigator.clipboard?.writeText(S.copy).then(()=>toast('복사했어요'),()=>toast('아래 글을 길게 눌러 복사하세요'))},
+  copy(){give(monthText())},
   tag(v){const i=v.indexOf('|');put('settings',{tag:{[v.slice(i+1)]:v.slice(0,i)}})},
   op(v){S.copy='';put('settings',{op:v})},
-  askcopy(){S.copy=askText();navigator.clipboard?.writeText(S.copy).then(()=>toast('복사했어요'),()=>toast('아래 글을 길게 눌러 복사하세요'))},
+  askcopy(){give(askText())},
+  restore(){if(mode==='wait')return toast('지난 기록을 아직 불러오는 중이에요');$('file').click()},
   async backup(){
     if(mode==='wait')return toast('지난 기록을 아직 불러오는 중이에요');
     const o={};for(const k of[...keys(),'settings'])o[k]=doc(k);
     const data=JSON.stringify(o,null,1),filename='수첩-보관-'+today()+'.json';
+    if(Phone)return Phone.saveFile(filename,data);
     if(mode==='local'){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type:'application/json'}));a.download=filename;a.click();return}
     try{const d=await claude.use('downloads');if(!d)return toast('이 화면에서는 파일로 보관할 수 없어요');await d.save({filename,data});toast('파일로 보관했어요')}catch{toast('파일로 보관하지 못했어요')}
   }
 };
 document.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(!b||b.disabled)return;if(b.dataset.a!=='undo')$('toast').hidden=true;const r=A[b.dataset.a](b.dataset.v);render(r===1)});
 document.addEventListener('input',e=>{const k=e.target.dataset.d;if(k==='memo'){if(S.form)S.form.m=e.target.value}else if(k)S[k]=e.target.value});
+$('file').addEventListener('change',e=>{const f=e.target.files[0];e.target.value='';if(f)load(f)});
 document.addEventListener('keydown',e=>{const k=e.target.dataset?.enter;if(k&&e.key==='Enter'&&!e.isComposing){A[k]();render()}});
 document.addEventListener('focusout',()=>setTimeout(()=>{if(later&&!document.activeElement?.matches?.('input,textarea'))render()},250));
 /* 밤새 켜 두어도 다음 날 열면 오늘로 넘어간다 */

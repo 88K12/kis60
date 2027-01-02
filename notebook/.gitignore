@@ -1,1 +1,4 @@
 수첩-보관-*.json
+android/build/
+*.jks
+*.apk
